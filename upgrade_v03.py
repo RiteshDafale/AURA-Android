@@ -100,3 +100,25 @@ patch(p/"AndroidManifest.xml",[
 ('<receiver android:name=".AlarmReceiver" android:exported="false"/>','<receiver android:name=".AlarmReceiver" android:exported="false"/><receiver android:name=".ReminderActionReceiver" android:exported="false"/>')
 ])
 print("AURA 0.3 source patch applied")
+
+# Adaptive launcher artwork, kept as scalable Android resources.
+(drawable/"ic_aura_launcher_foreground.xml").write_text('''<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+ <path android:fillColor="#173B4C" android:pathData="M54,25 A29,29 0,1 1,54 83 A29,29 0,1 1,54 25"/>
+ <path android:fillColor="#00000000" android:strokeColor="#42A8B7" android:strokeWidth="1.2" android:pathData="M54,23 A31,31 0,1 1,54 85 A31,31 0,1 1,54 23"/>
+ <path android:fillColor="#00000000" android:strokeColor="#60F3ED" android:strokeWidth="4" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M38,68 L54,35 L70,68 M44,56 L64,56"/>
+ <path android:fillColor="#00000000" android:strokeColor="#D0FFFB" android:strokeWidth="2" android:strokeLineCap="round" android:pathData="M48,72 L48,76 M54,70 L54,78 M60,72 L60,76"/>
+ <path android:fillColor="#80FFF5" android:pathData="M76,31 A2,2 0,1 1,76 35 A2,2 0,1 1,76 31"/>
+</vector>''')
+(drawable/"ic_aura_launcher_background.xml").write_text('''<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+ <path android:fillColor="#111827" android:pathData="M0,0 L108,0 L108,108 L0,108 Z"/>
+</vector>''')
+adaptive=p/"res/mipmap-anydpi-v26"
+adaptive.mkdir(parents=True,exist_ok=True)
+(adaptive/"ic_aura_launcher.xml").write_text('''<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+ <background android:drawable="@drawable/ic_aura_launcher_background"/>
+ <foreground android:drawable="@drawable/ic_aura_launcher_foreground"/>
+</adaptive-icon>''')
+patch(p/"AndroidManifest.xml",[
+ ('android:icon="@android:drawable/ic_lock_idle_alarm"','android:icon="@mipmap/ic_aura_launcher" android:roundIcon="@mipmap/ic_aura_launcher"')
+])
+print("AURA adaptive launcher icon added")
