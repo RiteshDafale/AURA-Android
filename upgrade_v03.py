@@ -122,3 +122,169 @@ patch(p/"AndroidManifest.xml",[
  ('android:icon="@android:drawable/ic_lock_idle_alarm"','android:icon="@mipmap/ic_aura_launcher" android:roundIcon="@mipmap/ic_aura_launcher"')
 ])
 print("AURA adaptive launcher icon added")
+
+# v0.4: one media playback path, private headset routing, and mute controls.
+patch(Path("aura-android/app/build.gradle"),[("versionCode 3; versionName '0.3'","versionCode 4; versionName '0.4'")])
+(j/"VoiceService.java").write_text('''package com.aura.reminder;
+
+import android.app.*;
+import android.content.*;
+import android.media.*;
+import android.os.*;
+import android.speech.tts.*;
+import java.io.File;
+import java.util.*;
+import org.json.JSONObject;
+
+public class VoiceService extends Service {
+ private static int playingId=Integer.MIN_VALUE;
+ private final Handler handler=new Handler(Looper.getMainLooper());
+ private TextToSpeech tts;
+ private MediaPlayer player;
+ private File generated;
+ private AudioManager audioManager;
+ private AudioDeviceCallback devices;
+ private BroadcastReceiver noisy;
+ private int active;
+ private boolean privateOutput, routeConfirmed;
+ private static final int FOREGROUND_ID=2000000000;
+ private static final AudioAttributes MEDIA=new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build();
+
+ static boolean muted(Context c){return c.getSharedPreferences("aura",0).getBoolean("voice_muted",false);}
+ static void setMuted(Context c,boolean value){c.getSharedPreferences("aura",0).edit().putBoolean("voice_muted",value).apply();if(value)c.stopService(new Intent(c,VoiceService.class));}
+ static void muteNow(Context c,int id){if(playingId==id)c.stopService(new Intent(c,VoiceService.class));}
+ @Override public IBinder onBind(Intent i){return null;}
+ private static boolean headphones(AudioDeviceInfo d){
+  if(d==null)return false;
+  int t=d.getType();
+  return t==AudioDeviceInfo.TYPE_WIRED_HEADPHONES||t==AudioDeviceInfo.TYPE_WIRED_HEADSET||t==AudioDeviceInfo.TYPE_USB_HEADSET||t==AudioDeviceInfo.TYPE_BLUETOOTH_A2DP||t==AudioDeviceInfo.TYPE_BLUETOOTH_SCO||t==AudioDeviceInfo.TYPE_HEARING_AID||t==AudioDeviceInfo.TYPE_BLE_HEADSET;
+ }
+ private AudioDeviceInfo headset(){
+  if(audioManager==null)return null;
+  AudioDeviceInfo fallback=null;
+  for(AudioDeviceInfo d:audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)){
+   if(!headphones(d))continue;
+   if(d.getType()!=AudioDeviceInfo.TYPE_BLUETOOTH_SCO)return d;
+   fallback=d;
+  }
+  return fallback;
+ }
+ private void watchOutput(int token){
+  devices=new AudioDeviceCallback(){
+   @Override public void onAudioDevicesAdded(AudioDeviceInfo[] d){if(active==token&&player!=null&&!privateOutput&&headset()!=null)finish(token);}
+   @Override public void onAudioDevicesRemoved(AudioDeviceInfo[] d){if(active==token&&privateOutput&&headset()==null)finish(token);}
+  };
+  audioManager.registerAudioDeviceCallback(devices,handler);
+  noisy=new BroadcastReceiver(){@Override public void onReceive(Context c,Intent i){if(active==token)finish(token);}};
+  IntentFilter f=new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY);
+  if(Build.VERSION.SDK_INT>=33)registerReceiver(noisy,f,Context.RECEIVER_NOT_EXPORTED);else registerReceiver(noisy,f);
+ }
+ @Override public int onStartCommand(Intent intent,int flags,int startId){
+  release();active=startId;
+  int id=intent==null?-1:intent.getIntExtra("id",-1);
+  Store.Item found=Store.get(this,id);
+  boolean preview=intent!=null&&intent.getBooleanExtra("preview",false);
+  if(preview){found=new Store.Item(new JSONObject());found.title="Voice preview";found.message=intent.getStringExtra("message");found.voice=intent.getStringExtra("voice");found.audio=intent.getStringExtra("audio");}
+  final Store.Item item=found;
+  playingId=id;
+  AlarmReceiver.channels(this);
+  Notification.Builder n=new Notification.Builder(this,"playback_v04").setSmallIcon(R.drawable.ic_aura_notification).setColor(0xff55dde0).setContentTitle("AURA • Voice playback").setContentText(item==null?"Reminder":item.title).setOnlyAlertOnce(true).setContentIntent(AlarmReceiver.open(this,id)).addAction(new Notification.Action.Builder(0,"Mute",ReminderActionReceiver.pending(this,"mute",id)).build());
+  startForeground(FOREGROUND_ID,n.build());
+  if(item==null||muted(this)){finish(startId);return START_NOT_STICKY;}
+  audioManager=getSystemService(AudioManager.class);
+  privateOutput=headset()!=null;
+  try{watchOutput(startId);}catch(RuntimeException e){finish(startId);return START_NOT_STICKY;}
+  handler.postDelayed(()->finish(startId),120000);
+  if("Imported audio".equals(item.voice)&&item.audio!=null&&!item.audio.isEmpty()){play(item.audio,startId);return START_NOT_STICKY;}
+  tts=new TextToSpeech(this,status->handler.post(()->{
+   if(active!=startId||tts==null)return;
+   if(status!=TextToSpeech.SUCCESS){finish(startId);return;}
+   if(tts.setLanguage(Locale.ENGLISH)<0){finish(startId);return;}
+   boolean strict=item.voice!=null&&item.voice.startsWith("Strict");
+   if(strict){try{Voice base=tts.getVoice();ArrayList<Voice> voices=new ArrayList<>(tts.getVoices());voices.sort(Comparator.comparing(Voice::getName));for(Voice v:voices){if(base!=null&&!v.equals(base)&&!v.isNetworkConnectionRequired()&&v.getLocale().equals(base.getLocale())){if(tts.setVoice(v)==TextToSpeech.SUCCESS)break;}}}catch(Exception ignored){}}
+   tts.setPitch(strict?0.65f:1.18f);tts.setSpeechRate(strict?0.80f:1.02f);
+   String text=item.message==null?"":item.message.trim();
+   String lower=text.toLowerCase(Locale.ENGLISH);
+   String spoken=strict?((lower.startsWith("attention")?"":"Attention. ")+text+(lower.contains("start now")?"":" Start now.")):((lower.startsWith("hello")?"":"Hello. ")+text);
+   if(spoken.length()>TextToSpeech.getMaxSpeechInputLength())spoken=spoken.substring(0,TextToSpeech.getMaxSpeechInputLength());
+   try{generated=File.createTempFile("aura_voice_",".wav",getCacheDir());}catch(Exception e){finish(startId);return;}
+   final File file=generated;
+   tts.setOnUtteranceProgressListener(new UtteranceProgressListener(){
+    public void onStart(String u){}
+    public void onDone(String u){handler.post(()->{if(active==startId&&generated==file)play(file.getAbsolutePath(),startId);});}
+    public void onError(String u){handler.post(()->finish(startId));}
+   });
+   if(tts.synthesizeToFile(spoken,new Bundle(),file,"aura-"+startId)==TextToSpeech.ERROR)finish(startId);
+  }));
+  return START_NOT_STICKY;
+ }
+ private void play(String path,int token){
+  if(active!=token||muted(this)){finish(token);return;}
+  try{
+   AudioDeviceInfo target=headset();
+   if(privateOutput&&target==null){finish(token);return;}
+   privateOutput=target!=null;
+   if(privateOutput&&Build.VERSION.SDK_INT<28){finish(token);return;}
+   player=new MediaPlayer();player.setAudioAttributes(MEDIA);
+   player.setDataSource(path);
+   if(privateOutput){
+    if(!player.setPreferredDevice(target)){finish(token);return;}
+    player.setVolume(0f,0f);
+    player.addOnRoutingChangedListener(r->{if(active==token&&routeConfirmed&&player!=null&&!headphones(player.getRoutedDevice()))finish(token);},handler);
+   }
+   player.setOnCompletionListener(p->finish(token));
+   player.setOnErrorListener((p,w,e)->{finish(token);return true;});
+   player.setOnPreparedListener(p->{
+    if(active!=token||player!=p)return;
+    try{
+     if(muted(this)||(!privateOutput&&headset()!=null)){finish(token);return;}
+     p.start();
+     if(privateOutput)confirmRoute(p,token,0);
+    }catch(RuntimeException e){finish(token);}
+   });
+   player.prepareAsync();
+  }catch(Exception e){finish(token);}
+ }
+ private void confirmRoute(MediaPlayer p,int token,int attempts){
+  if(active!=token||player!=p)return;
+  try{
+   if(headphones(p.getRoutedDevice())){
+    routeConfirmed=true;
+    p.setOnSeekCompleteListener(mp->{if(active==token&&player==mp){if(headphones(mp.getRoutedDevice())&&!muted(this))mp.setVolume(1f,1f);else finish(token);}});
+    p.seekTo(0);
+   }else if(attempts<12&&headset()!=null)handler.postDelayed(()->confirmRoute(p,token,attempts+1),100);
+   else finish(token);
+  }catch(RuntimeException e){finish(token);}
+ }
+ private void finish(int token){if(active==token){release();stopForeground(STOP_FOREGROUND_REMOVE);stopSelf(token);}}
+ private void release(){
+  active=0;playingId=Integer.MIN_VALUE;routeConfirmed=false;privateOutput=false;
+  handler.removeCallbacksAndMessages(null);
+  if(tts!=null){tts.stop();tts.shutdown();tts=null;}
+  if(player!=null){player.release();player=null;}
+  if(generated!=null){generated.delete();generated=null;}
+  if(devices!=null&&audioManager!=null){try{audioManager.unregisterAudioDeviceCallback(devices);}catch(RuntimeException ignored){}devices=null;}
+  if(noisy!=null){try{unregisterReceiver(noisy);}catch(RuntimeException ignored){}noisy=null;}
+ }
+ @Override public void onDestroy(){release();super.onDestroy();}
+}
+''')
+patch(j/"AlarmReceiver.java",[
+ ('"reminders"','"reminders_v04"'),
+ ('"reminders"','"reminders_v04"'),
+ ('n.createNotificationChannel(new NotificationChannel("playback","Voice playback",NotificationManager.IMPORTANCE_LOW));','NotificationChannel playback=new NotificationChannel("playback_v04","Voice playback",NotificationManager.IMPORTANCE_LOW);playback.setSound(null,null);playback.enableVibration(false);n.createNotificationChannel(playback);'),
+ ('.addAction(new Notification.Action.Builder(0,"Snooze 10m"','.addAction(new Notification.Action.Builder(0,"Mute",ReminderActionReceiver.pending(c,"mute",id)).build()).addAction(new Notification.Action.Builder(0,"Snooze 10m"'),
+ ('try{c.startForegroundService(new Intent(c,VoiceService.class).putExtra("id",id));}','try{if(!VoiceService.muted(c))c.startForegroundService(new Intent(c,VoiceService.class).putExtra("id",id));}')
+])
+patch(j/"ReminderActionReceiver.java",[
+ ('int id=intent.getIntExtra("id",-1);Store.Item i=Store.get(c,id);','int id=intent.getIntExtra("id",-1);if("mute".equals(intent.getAction())){VoiceService.muteNow(c,id);return;}Store.Item i=Store.get(c,id);')
+])
+patch(j/"MainActivity.java",[
+ ('label("VERSION 0.3",10,MUTED);','label("VERSION 0.4",10,MUTED);'),
+ ('primary("+ Create reminder",()->editor(null));','primary("+ Create reminder",()->editor(null));button(VoiceService.muted(this)?"Unmute voice reminders":"Mute all voice reminders",()->{VoiceService.setMuted(this,!VoiceService.muted(this));home();});'),
+ ('button("Preview selected voice",this::previewVoice);','button("Preview selected voice",this::previewVoice);button("Mute playback",()->stopService(new Intent(this,VoiceService.class)));'),
+ ('String m=mode();if(m.equals("Imported audio")','if(VoiceService.muted(this)){toast("Voice reminders are muted. Unmute on the home screen.");return;}String m=mode();if(m.equals("Imported audio")'),
+ ('button("Play voice now",()->startForegroundService(new Intent(this,VoiceService.class).putExtra("id",id)));','button("Play voice now",()->{if(VoiceService.muted(this)){toast("Voice reminders are muted. Unmute on the home screen.");return;}startForegroundService(new Intent(this,VoiceService.class).putExtra("id",id));});button("Mute playback",()->VoiceService.muteNow(this,id));'),
+ ('Strict: deep voice, alert tone and firm wording.','Strict: deep voice and firm wording.')
+])
+print("AURA 0.4 media routing and mute controls applied")
