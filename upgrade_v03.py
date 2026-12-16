@@ -288,3 +288,184 @@ patch(j/"MainActivity.java",[
  ('Strict: deep voice, alert tone and firm wording.','Strict: deep voice and firm wording.')
 ])
 print("AURA 0.4 media routing and mute controls applied")
+
+# v0.5: recurring schedules, screenshot-first notification previews.
+patch(Path("aura-android/app/build.gradle"),[("versionCode 4; versionName '0.4'","versionCode 5; versionName '0.5'")])
+patch(j/"Store.java",[
+ ('String title, message, voice, image, audio, state;','String title, message, voice, image, audio, state; String repeatMode, repeatTimes, remaining; int repeatCount, repeatInterval, repeatDays; long lastFired;'),
+ ('state=o.optString("state","pending");','state=o.optString("state","pending");repeatMode=o.optString("repeatMode","once");repeatTimes=o.optString("repeatTimes","09:00, 12:00, 15:00, 18:00");remaining=o.optString("remaining","");repeatCount=o.optInt("repeatCount",4);repeatInterval=o.optInt("repeatInterval",180);repeatDays=o.optInt("repeatDays",1);lastFired=o.optLong("lastFired",0);'),
+ ('.put("state",state);','.put("state",state).put("repeatMode",repeatMode).put("repeatTimes",repeatTimes).put("remaining",remaining).put("repeatCount",repeatCount).put("repeatInterval",repeatInterval).put("repeatDays",repeatDays).put("lastFired",lastFired);')
+])
+(j/"RepeatPlan.java").write_text(r'''package com.aura.reminder;
+
+import android.content.Context;
+import android.app.NotificationManager;
+import java.util.*;
+import java.text.SimpleDateFormat;
+
+final class RepeatPlan {
+ static TreeSet<Long> queue(Store.Item i){
+  TreeSet<Long> q=new TreeSet<>();
+  if(i.remaining!=null&&!i.remaining.isEmpty())for(String s:i.remaining.split(","))try{long t=Long.parseLong(s);if(t>0)q.add(t);}catch(NumberFormatException ignored){}
+  return q;
+ }
+ static void setQueue(Store.Item i,Collection<Long> q){StringBuilder b=new StringBuilder();for(long t:q){if(b.length()>0)b.append(',');b.append(t);}i.remaining=b.toString();}
+ static String summary(Store.Item i){
+  if("interval".equals(i.repeatMode))return i.repeatCount+" times/day · every "+i.repeatInterval+" min · "+i.repeatDays+" day(s)";
+  if("times".equals(i.repeatMode))return i.repeatTimes+" · "+i.repeatDays+" day(s)";
+  return "One-time reminder";
+ }
+ static int remainingCount(Store.Item i){return ("pending".equals(i.state)?1:0)+queue(i).size();}
+ static void configure(Store.Item i,long anchor,int mode,String count,String interval,String times,String days,long now){
+  i.repeatMode=mode==1?"interval":mode==2?"times":"once";
+  i.remaining="";i.lastFired=0;i.repeatDays=1;i.repeatCount=4;i.repeatInterval=180;i.repeatTimes="09:00, 12:00, 15:00, 18:00";
+  TreeSet<Long> q=new TreeSet<>();
+  if(mode==0){if(anchor<=now)throw new IllegalArgumentException("Choose a future time.");q.add(anchor);}
+  else{
+   i.repeatDays=integer(days,1,30,"Duration (days)");
+   Calendar base=Calendar.getInstance();base.setTimeInMillis(anchor);
+   int start=base.get(Calendar.HOUR_OF_DAY)*60+base.get(Calendar.MINUTE);
+   base.set(Calendar.HOUR_OF_DAY,0);base.set(Calendar.MINUTE,0);base.set(Calendar.SECOND,0);base.set(Calendar.MILLISECOND,0);
+   TreeSet<Integer> mins=new TreeSet<>();
+   if(mode==1){
+    i.repeatCount=integer(count,2,24,"Reminders per day");i.repeatInterval=integer(interval,1,720,"Interval in minutes");
+    if(start+(i.repeatCount-1)*i.repeatInterval>=1440)throw new IllegalArgumentException("Your last reminder would be after midnight. Choose fewer repeats, a shorter interval, or an earlier start.");
+    for(int k=0;k<i.repeatCount;k++)mins.add(start+k*i.repeatInterval);
+   }else{
+    String[] parts=times.trim().split("[,;\\n]+");
+    if(parts.length>24)throw new IllegalArgumentException("Enter up to 24 times per day.");
+    for(String s:parts){
+     String[] h=s.trim().split(":",-1);
+     if(h.length!=2||!h[0].matches("\\d{1,2}")||!h[1].matches("\\d{2}"))throw new IllegalArgumentException("Use 24-hour times, e.g. 09:00, 12:00, 15:00, 18:00.");
+     int hr=integer(h[0],0,23,"Hour"),min=integer(h[1],0,59,"Minute");
+     if(!mins.add(hr*60+min))throw new IllegalArgumentException("Please remove duplicate times.");
+    }
+    if(mins.isEmpty())throw new IllegalArgumentException("Enter at least one time.");
+    i.repeatCount=mins.size();StringBuilder b=new StringBuilder();for(int m:mins){if(b.length()>0)b.append(", ");b.append(String.format(Locale.US,"%02d:%02d",m/60,m%60));}i.repeatTimes=b.toString();
+   }
+   for(int day=0;day<i.repeatDays;day++){
+    Calendar date=(Calendar)base.clone();date.add(Calendar.DAY_OF_YEAR,day);
+    for(int m:mins){Calendar t=(Calendar)date.clone();t.set(Calendar.HOUR_OF_DAY,m/60);t.set(Calendar.MINUTE,m%60);long ms=t.getTimeInMillis();if(ms>now)q.add(ms);}
+   }
+   if(q.isEmpty())throw new IllegalArgumentException("No future reminders in this schedule. Choose a later date or more days.");
+  }
+  i.when=q.pollFirst();setQueue(i,q);i.state="pending";
+ }
+ private static int integer(String s,int lo,int hi,String name){
+  try{int n=Integer.parseInt(s.trim());if(n>=lo&&n<=hi)return n;}catch(Exception ignored){}
+  throw new IllegalArgumentException(name+" must be between "+lo+" and "+hi+".");
+ }
+ static void afterFire(Store.Item i,long now){
+  i.lastFired=now;TreeSet<Long> q=queue(i);while(!q.isEmpty()&&q.first()<=now)q.pollFirst();
+  if(q.isEmpty())i.state="due";else{i.when=q.pollFirst();i.state="pending";}
+  setQueue(i,q);
+ }
+ static void snooze(Context c,Store.Item i){
+  if(!Alarms.allowed(c))throw new SecurityException("Enable exact alarms.");
+  TreeSet<Long> q=queue(i);
+  if("pending".equals(i.state)&&i.when>System.currentTimeMillis())q.add(i.when);
+  q.add(System.currentTimeMillis()+600000L);
+  i.when=q.pollFirst();setQueue(i,q);i.lastFired=0;i.state="pending";
+  Store.save(c,i);Alarms.schedule(c,i);
+  c.getSystemService(NotificationManager.class).cancel(i.id);VoiceService.muteNow(c,i.id);
+ }
+ static void done(Context c,Store.Item i){
+  Alarms.cancel(c,i.id);i.state="done";i.remaining="";i.lastFired=0;Store.save(c,i);VoiceService.muteNow(c,i.id);
+ }
+}
+''')
+(j/"AlarmReceiver.java").write_text(r'''package com.aura.reminder;
+import android.app.*;
+import android.content.*;
+import android.graphics.*;
+import android.os.Build;
+
+public class AlarmReceiver extends BroadcastReceiver {
+ static void channels(Context c){
+  NotificationManager n=c.getSystemService(NotificationManager.class);
+  NotificationChannel a=new NotificationChannel("reminders_v04","Voice reminders",NotificationManager.IMPORTANCE_HIGH);a.setSound(null,null);n.createNotificationChannel(a);
+  NotificationChannel playback=new NotificationChannel("playback_v04","Voice playback",NotificationManager.IMPORTANCE_LOW);playback.setSound(null,null);playback.enableVibration(false);n.createNotificationChannel(playback);
+ }
+ static PendingIntent open(Context c,int id){return PendingIntent.getActivity(c,id,new Intent(c,MainActivity.class).putExtra("open_id",id).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP|Intent.FLAG_ACTIVITY_SINGLE_TOP),PendingIntent.FLAG_UPDATE_CURRENT|PendingIntent.FLAG_IMMUTABLE);}
+ private static Bitmap picture(String path){
+  if(path==null||path.isEmpty())return null;
+  BitmapFactory.Options o=new BitmapFactory.Options();o.inJustDecodeBounds=true;BitmapFactory.decodeFile(path,o);
+  if(o.outWidth<=0||o.outHeight<=0)return null;
+  o.inSampleSize=1;while(Math.max(o.outWidth,o.outHeight)/o.inSampleSize>1024)o.inSampleSize*=2;
+  o.inJustDecodeBounds=false;return BitmapFactory.decodeFile(path,o);
+ }
+ @Override public void onReceive(Context c,Intent intent){
+  int id=intent.getIntExtra("id",-1);Store.Item i=Store.get(c,id);if(i==null||!"pending".equals(i.state))return;
+  long now=System.currentTimeMillis();if(i.when>now+1000){try{Alarms.schedule(c,i);}catch(SecurityException ignored){}return;}
+  RepeatPlan.afterFire(i,now+1000);Store.save(c,i);if("pending".equals(i.state))try{Alarms.schedule(c,i);}catch(SecurityException ignored){}
+  channels(c);
+  String subtitle=i.voice.startsWith("Strict")?"Strict reminder":"AURA reminder";
+  int count=RepeatPlan.remainingCount(i);if(count>0)subtitle+=" · "+count+" left";
+  Notification.Builder n=new Notification.Builder(c,"reminders_v04").setSmallIcon(R.drawable.ic_aura_notification).setColor(0xff55dde0)
+   .setSubText(subtitle).setContentTitle(i.title).setContentText(i.message).setStyle(new Notification.BigTextStyle().bigText(i.message))
+   .setContentIntent(open(c,id)).setAutoCancel(true).setCategory(Notification.CATEGORY_REMINDER).setVisibility(Notification.VISIBILITY_PRIVATE)
+   .addAction(new Notification.Action.Builder(0,"Mute",ReminderActionReceiver.pending(c,"mute",id)).build())
+   .addAction(new Notification.Action.Builder(0,"Snooze 10m",ReminderActionReceiver.pending(c,"snooze",id)).build())
+   .addAction(new Notification.Action.Builder(0,"Done",ReminderActionReceiver.pending(c,"done",id)).build());
+  Bitmap b=picture(i.image);
+  if(b!=null){
+   int max=Math.max(b.getWidth(),b.getHeight());
+   Bitmap thumb=Bitmap.createScaledBitmap(b,Math.max(1,b.getWidth()*96/max),Math.max(1,b.getHeight()*96/max),true);
+   n.setLargeIcon(thumb).setContentText("Screenshot attached · Tap to open");
+   Notification.BigPictureStyle style=new Notification.BigPictureStyle().bigPicture(b).setBigContentTitle(i.title).setSummaryText(i.message);
+   if(Build.VERSION.SDK_INT>=31)style.showBigPictureWhenCollapsed(true);
+   n.setStyle(style);
+  }
+  try{c.getSystemService(NotificationManager.class).notify(id,n.build());}catch(SecurityException ignored){}
+  try{if(!VoiceService.muted(c))c.startForegroundService(new Intent(c,VoiceService.class).putExtra("id",id));}catch(RuntimeException ignored){}
+ }
+}
+''')
+(j/"ReminderActionReceiver.java").write_text(r'''package com.aura.reminder;
+import android.app.*;
+import android.content.*;
+import android.widget.Toast;
+public class ReminderActionReceiver extends BroadcastReceiver {
+ static PendingIntent pending(Context c,String action,int id){
+  return PendingIntent.getBroadcast(c,id,new Intent(c,ReminderActionReceiver.class).setAction(action).putExtra("id",id),PendingIntent.FLAG_UPDATE_CURRENT|PendingIntent.FLAG_IMMUTABLE);
+ }
+ @Override public void onReceive(Context c,Intent intent){
+  int id=intent.getIntExtra("id",-1);String action=intent.getAction();
+  if("mute".equals(action)){VoiceService.muteNow(c,id);return;}
+  Store.Item i=Store.get(c,id);if(i==null||"done".equals(i.state)||(!"due".equals(i.state)&&i.lastFired==0))return;
+  try{
+   if("snooze".equals(action))RepeatPlan.snooze(c,i);
+   else if("done".equals(action))RepeatPlan.done(c,i);
+  }catch(SecurityException e){Toast.makeText(c,"Enable exact alarms in AURA.",Toast.LENGTH_LONG).show();}
+ }
+}
+''')
+patch(j/"MainActivity.java",[
+ ('private Store.Item original;','private Store.Item original; private Spinner repeat; private EditText repeatCount, repeatInterval, repeatTimes, repeatDays; private LinearLayout intervalPanel,timesPanel,daysPanel;'),
+ ('label("VERSION 0.4",10,MUTED);','label("VERSION 0.5",10,MUTED);'),
+ ('meta.setTextColor(MUTED);','meta.setText(meta.getText()+"\\n"+RepeatPlan.summary(i)+("pending".equals(i.state)?" · "+RepeatPlan.remainingCount(i)+" left":""));meta.setTextColor(MUTED);'),
+ ('button("Choose date & time",this::pickDate);label("VOICE MODE"','button("Choose date & time",this::pickDate);repeatEditor();label("VOICE MODE"'),
+ ('private String mode(){','''private EditText repeatField(LinearLayout parent,String title,String value,boolean number){
+  TextView l=new TextView(this);l.setText(title);l.setTextColor(MUTED);l.setTextSize(13);parent.addView(l);
+  EditText e=new EditText(this);e.setText(value);e.setTextColor(INK);e.setTextSize(16);e.setPadding(dp(12),dp(10),dp(12),dp(10));e.setBackground(bg(CARD,10));e.setSingleLine(number);if(number)e.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);else e.setInputType(android.text.InputType.TYPE_CLASS_TEXT|android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE);parent.addView(e,new LinearLayout.LayoutParams(-1,-2));return e;
+ }
+ private LinearLayout repeatPanel(){LinearLayout l=new LinearLayout(this);l.setOrientation(LinearLayout.VERTICAL);root.addView(l,new LinearLayout.LayoutParams(-1,-2));return l;}
+ private void repeatEditor(){
+  label("REPEAT & DURATION",13,ACCENT);
+  repeat=new Spinner(this);repeat.setAdapter(new ArrayAdapter<String>(this,android.R.layout.simple_spinner_dropdown_item,new String[]{"Once","Repeat at intervals","Specific times each day"}));root.addView(repeat,new LinearLayout.LayoutParams(-1,dp(52)));
+  label("Choose the start date above. Only future occurrences will be scheduled.",13,MUTED);
+  intervalPanel=repeatPanel();repeatCount=repeatField(intervalPanel,"Reminders per day","4",true);repeatInterval=repeatField(intervalPanel,"Interval (minutes)","180",true);
+  timesPanel=repeatPanel();repeatTimes=repeatField(timesPanel,"Daily times (24-hour, comma separated)","09:00, 12:00, 15:00, 18:00",false);
+  daysPanel=repeatPanel();repeatDays=repeatField(daysPanel,"Duration in days (1–30)","1",true);
+  repeat.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener(){public void onItemSelected(android.widget.AdapterView<?> p,View v,int pos,long id){intervalPanel.setVisibility(pos==1?View.VISIBLE:View.GONE);timesPanel.setVisibility(pos==2?View.VISIBLE:View.GONE);daysPanel.setVisibility(pos==0?View.GONE:View.VISIBLE);}public void onNothingSelected(android.widget.AdapterView<?> p){}});
+  intervalPanel.setVisibility(View.GONE);timesPanel.setVisibility(View.GONE);daysPanel.setVisibility(View.GONE);space(10);
+ }
+ private String mode(){'''),
+ ('voice.setSelection(i.voice.startsWith("Strict")?1:i.voice.equals("Imported audio")?2:0);','voice.setSelection(i.voice.startsWith("Strict")?1:i.voice.equals("Imported audio")?2:0);repeat.setSelection("interval".equals(i.repeatMode)?1:"times".equals(i.repeatMode)?2:0);repeatCount.setText(String.valueOf(i.repeatCount));repeatInterval.setText(String.valueOf(i.repeatInterval));repeatTimes.setText(i.repeatTimes);repeatDays.setText(String.valueOf(i.repeatDays));'),
+ ('if(when<=System.currentTimeMillis()){toast("Choose a future time.");return;}','if(repeat.getSelectedItemPosition()==0&&when<=System.currentTimeMillis()){toast("Choose a future time.");return;}'),
+ ('i.when=when;i.voice=mode;i.image=image;i.audio=audio;i.state="pending";','i.voice=mode;i.image=image;i.audio=audio;try{RepeatPlan.configure(i,when,repeat.getSelectedItemPosition(),repeatCount.getText().toString(),repeatInterval.getText().toString(),repeatTimes.getText().toString(),repeatDays.getText().toString(),System.currentTimeMillis());}catch(IllegalArgumentException e){toast(e.getMessage());return;}'),
+ ('label(i.message,17,INK);','label(RepeatPlan.summary(i),14,MUTED);label(i.message,17,INK);'),
+ ('i.when=System.currentTimeMillis()+600000;i.state="pending";Store.save(this,i);try{Alarms.schedule(this,i);getSystemService(NotificationManager.class).cancel(id);stopService(new Intent(this,VoiceService.class));home();}','try{RepeatPlan.snooze(this,i);home();}'),
+ ('primary("Mark done",()->{Alarms.cancel(this,id);i.state="done";Store.save(this,i);stopService(new Intent(this,VoiceService.class));home();});','primary("Mark done",()->{if(RepeatPlan.remainingCount(i)>1)new AlertDialog.Builder(this).setMessage("Mark done and cancel all future occurrences?").setNegativeButton("Cancel",null).setPositiveButton("Done",(d,w)->{RepeatPlan.done(this,i);home();}).show();else{RepeatPlan.done(this,i);home();}});')
+])
+print("AURA 0.5 visual reminders and recurrence applied")
